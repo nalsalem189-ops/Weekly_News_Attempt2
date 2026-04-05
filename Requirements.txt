@@ -1,0 +1,8 @@
+feedparser
+requests
+beautifulsoup4
+lxml
+python-dateutil
+hijri-converter
+streamlit
+ollama
