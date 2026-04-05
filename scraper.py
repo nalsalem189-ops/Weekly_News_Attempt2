@@ -1,17 +1,21 @@
 """
 scraper.py
-Fetches articles from Google News RSS filtered by site and keywords.
+Fetches articles from Google News RSS using Strategy B:
+  - One request per site per locale (AR + EN) — no keywords in the query
+  - Filters by keywords locally after fetching
+  - 17 sites × 2 locales = 34 requests total
+  - No quoting of Arabic keywords (which returns 0 results)
 
 Returns raw article dicts — scoring happens in scorer.py.
 
 Each returned article dict:
     {
-        "title":       str,
-        "link":        str,
-        "published":   str  (ISO 8601 or empty),
-        "source":      str  (domain),
-        "language":    "ar" | "en",
-        "image_url":   str | None,
+        "title":     str,
+        "link":      str,
+        "published": str,   # ISO 8601
+        "source":    str,   # domain
+        "language":  "ar" | "en",
+        "image_url": str | None,
     }
 """
 
@@ -39,73 +43,121 @@ SITES = [
     "asharqbusiness.com",
     "aleqt.com",
     "cnbcarabia.com",
-    "alekhbariya.net",
     "alarabiya.net",
     "arabnews.com",
 ]
 
-# ── Keywords ──────────────────────────────────────────────────────────────────
+# ── Keywords for LOCAL filtering (no quoting, no sending to Google) ───────────
 ARABIC_KEYWORDS = [
     "سمة",
     "الشركة السعودية للمعلومات الائتمانية",
-    "نظام سمة",
-    "التقرير الائتماني",
-    "السلوك الائتماني",
-    "التعثر المالي",
-    "الملاءة المالية",
-    "نظام المعلومات الائتمانية",
+    "البنك المركزي السعودي",
+    "ساما",
     "القطاع المصرفي",
+    "القطاع المالي",
     "القروض الاستهلاكية",
     "التمويل العقاري",
-    "البنك المركزي السعودي",
     "القروض المتعثرة",
     "التمويل المسؤول",
     "شركات التمويل",
     "النمو الائتماني",
-    "التحول الرقمي في القطاع المالي",
-    "التوعية المالية",
     "التعثر الائتماني",
-    "الاستدامة المالية",
+    "الملاءة المالية",
+    "السلوك الائتماني",
+    "التوعية المالية",
+    "الشمول المالي",
+    "التحول الرقمي في القطاع المالي",
+    "نظام المعلومات الائتمانية",
+    "تبادل المعلومات الائتمانية",
+    "رؤية 2030",
+    "الاقتصاد السعودي",
     "ساي نت",
     "شركة بنفت",
     "شركة ملاءة",
+    "مالي",
+    "بنوك",
+    "بنك",
+    "ائتمان",
+    "استثمار",
+    "تمويل",
+    "أسهم",
+    "تداول",
 ]
 
 ENGLISH_KEYWORDS = [
-    "SIMAH",
-    "Credit Scoring Saudi Arabia",
-    "Consumer Credit Data",
-    "Commercial Credit Information",
-    "SAMA",
-    "Saudi Central Bank",
-    "SAMA Credit Regulation",
-    "Retail Lending Growth",
-    "Mortgage Credit Trends",
-    "Responsible Lending",
-    "Financial Inclusion Saudi Arabia",
-    "Open Banking Saudi Arabia",
-    "Credit Data Analytics",
-    "Alternative Credit Scoring",
-    "Fintech ecosystem KSA",
+    # SIMAH & SAMA
+    "simah",
+    "credit bureau",
+    "credit report",
+    "credit score",
+    "sama",
+    "saudi central bank",
+    # Financial terms
+    "credit",
+    "banking",
+    "bank",
+    "finance",
+    "financial",
+    "investment",
+    "economy",
+    "stock",
+    "loan",
+    "mortgage",
+    "vision 2030",
+    "fintech",
+    "open banking",
+    "responsible lending",
+    "non-performing",
+    # Saudi market specific (common in argaam.com EN articles)
+    "tasi",
+    "tadawul",
+    "sar ",       # Saudi Riyal amounts e.g. "SAR 176M"
+    "sukuk",
+    "cma",        # Capital Market Authority
+    "saudi",
+    "riyadh",
+    "insurance",
+    "dividend",
+    "earnings",
+    "revenue",
+    "profit",
+    "capital",
+    "shares",
+    "listing",
+    "ipo",
 ]
 
+# ── Sites with meaningful English content ─────────────────────────────────────
+# Only these return English financial articles worth fetching.
+# All other sites are Arabic-only — skip the EN locale request.
+EN_CAPABLE_SITES = {
+    "argaam.com",    # strong EN financial content confirmed
+    "maaal.com",     # moderate EN financial content confirmed
+    "arabnews.com",  # English-only site
+}
+
 # ── Config ────────────────────────────────────────────────────────────────────
-DAYS_BACK      = 7
-DELAY_SECS     = 2   # polite delay between requests
-MAX_PER_QUERY  = 20    # max entries to process per RSS query
+DAYS_BACK  = 7
+DELAY_SECS = 1.5   # polite delay between requests
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-def _build_rss_url(keyword: str, site: str, days_back: int = DAYS_BACK) -> str:
-    """Build a Google News RSS URL for a single keyword + site."""
-    query = f'"{keyword}" site:{site} when:{days_back}d'
+def _build_url(site: str, locale: str) -> str:
+    """
+    Build a Google News RSS URL for all articles from a site.
+    No keywords in the query — filtering happens locally.
+    locale: "ar" or "en"
+    """
+    query   = f"site:{site} when:{DAYS_BACK}d"
     encoded = urllib.parse.quote(query)
-    return f"https://news.google.com/rss/search?q={encoded}&hl=ar&gl=SA&ceid=SA:ar"
+    return (
+        f"https://news.google.com/rss/search"
+        f"?q={encoded}&hl={locale}&gl=SA&ceid=SA:{locale}"
+    )
 
 
 def _parse_date(entry) -> str:
-    """Extract and normalise the publication date from an RSS entry."""
     raw = entry.get("published", "") or entry.get("updated", "")
     if not raw:
         return ""
@@ -118,23 +170,20 @@ def _parse_date(entry) -> str:
         return raw
 
 
-def _is_recent(date_str: str, days_back: int = DAYS_BACK) -> bool:
-    """Return True if article is within the lookback window."""
+def _is_recent(date_str: str) -> bool:
     if not date_str:
-        return True  # no date → keep optimistically
+        return True
     try:
         dt = datetime.fromisoformat(date_str)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
-        return dt >= cutoff
+        return dt >= datetime.now(timezone.utc) - timedelta(days=DAYS_BACK)
     except Exception:
         return True
 
 
-def _detect_language(text: str) -> str:
-    """Detect language from Unicode range of first meaningful characters."""
-    for ch in text:
+def _detect_language(title: str) -> str:
+    for ch in title:
         if "\u0600" <= ch <= "\u06FF":
             return "ar"
         if ch.isalpha():
@@ -144,25 +193,52 @@ def _detect_language(text: str) -> str:
 
 def _extract_real_url(entry) -> str:
     """
-    Extract the real publisher URL from the RSS entry.
-    Google News embeds it as an <a href="..."> inside the description.
-    Falls back to entry.link if not found.
+    Extract real publisher URL from a Google News RSS entry.
+    Priority: description HTML -> feedparser links[] -> entry.link (CBMi redirect)
     """
     for field in ("summary", "description"):
         raw = entry.get(field, "")
         if isinstance(raw, dict):
             raw = raw.get("value", "")
         if raw:
-            matches = re.findall(r'href=["\']([^"\']+)["\']', raw, re.IGNORECASE)
+            matches = re.findall(r'href=["\'"]([^"\'"]+)["\'"]', raw, re.IGNORECASE)
             for href in matches:
                 if href.startswith("http") and "news.google.com" not in href:
                     return href
+    for link_obj in entry.get("links", []):
+        href = link_obj.get("href", "")
+        if href.startswith("http") and "news.google.com" not in href:
+            return href
     return entry.get("link", "")
 
 
+def _resolve_url(url: str) -> str:
+    """
+    Resolve a Google News CBMi... redirect to the real article URL.
+    Follows HTTP redirects. Returns original if resolution fails.
+    """
+    if not url or "news.google.com" not in url:
+        return url
+    from datetime import datetime
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"    [{ts}] resolving {url[:80]}...", end=" ", flush=True)
+    try:
+        import requests as _req
+        resp = _req.get(
+            url, timeout=8, allow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        final = resp.url
+        if final and "news.google.com" not in final:
+            print(f"→ {final[:60]}", flush=True)
+            return final
+        print(f"→ still google ({resp.status_code})", flush=True)
+    except Exception as exc:
+        print(f"→ ERROR: {exc}", flush=True)
+    return url
+
+
 def _extract_image(entry) -> str | None:
-    """Try to pull an image URL from the RSS entry media fields."""
-    # feedparser exposes media_content and media_thumbnail
     for field in ("media_content", "media_thumbnail"):
         items = entry.get(field, [])
         if items and isinstance(items, list):
@@ -173,63 +249,88 @@ def _extract_image(entry) -> str | None:
 
 
 def _clean_title(title: str) -> str:
-    """Remove ' - Source Name' suffix appended by Google News."""
-    # Google appends ' - Source Name' at the end
     parts = title.rsplit(" - ", 1)
     return parts[0].strip() if len(parts) == 2 else title.strip()
 
 
-def _fetch_rss(url: str) -> list:
-    """Fetch and parse an RSS feed, return list of feedparser entries."""
+def _keyword_matches(title: str, lang: str) -> bool:
+    """Check if article title contains any of our keywords."""
+    t   = title.lower()
+    kws = ARABIC_KEYWORDS if lang == "ar" else ENGLISH_KEYWORDS
+    return any(kw in t for kw in kws)
+
+
+def _fetch(url: str, timeout: int = 10) -> list:
+    import socket
+    from datetime import datetime
+    ts = datetime.now().strftime("%H:%M:%S")
+    print(f"    [{ts}] GET {url[:90]}", flush=True)
     try:
-        feed = feedparser.parse(url)
-        return feed.entries or []
+        old_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(timeout)
+        t0 = time.time()
+        try:
+            feed = feedparser.parse(url)
+        finally:
+            socket.setdefaulttimeout(old_timeout)
+        elapsed = time.time() - t0
+        entries = feed.entries or []
+        status  = getattr(feed, "status", "?")
+        print(f"    [{datetime.now().strftime('%H:%M:%S')}] → {len(entries)} entries | HTTP {status} | {elapsed:.1f}s", flush=True)
+        return entries
     except Exception as exc:
-        print(f"  [scraper] RSS fetch error: {exc}")
+        print(f"    [{datetime.now().strftime('%H:%M:%S')}] → ERROR: {exc}", flush=True)
         return []
 
 
 # ── Core scrape function ──────────────────────────────────────────────────────
 
-def scrape_site(site: str, keywords: list, days_back: int = DAYS_BACK) -> list:
+def scrape_site(site: str) -> list:
     """
-    Scrape one site using all provided keywords via Google News RSS.
-
-    Returns a deduplicated list of raw article dicts.
+    Scrape one site. Uses AR locale for all sites.
+    Also uses EN locale only for EN_CAPABLE_SITES.
+    Filters by keywords locally. Returns deduplicated article dicts.
     """
-    seen_titles: set = set()
-    articles: list = []
+    seen_links: set = set()
+    articles:   list = []
+    if site == "arabnews.com":
+        locales = ("en",)   # English-only site, AR locale returns 0
+    elif site in EN_CAPABLE_SITES:
+        locales = ("ar", "en")
+    else:
+        locales = ("ar",)   # Arabic-only — skip EN request entirely
 
-    for keyword in keywords:
-        url = _build_rss_url(keyword, site, days_back)
-        entries = _fetch_rss(url)
+    for locale in locales:
+        url     = _build_url(site, locale)
+        entries = _fetch(url)
 
-        for entry in entries[:MAX_PER_QUERY]:
+        for entry in entries:
             title = _clean_title(entry.get("title", ""))
             if not title:
                 continue
 
-            # deduplicate by normalised title
-            norm = " ".join(title.lower().split())
-            if norm in seen_titles:
-                continue
-            seen_titles.add(norm)
-
-            pub_date = _parse_date(entry)
-            if not _is_recent(pub_date, days_back):
+            link = _extract_real_url(entry)
+            if link in seen_links:
                 continue
 
-            link      = _extract_real_url(entry)
-            image_url = _extract_image(entry)
-            language  = _detect_language(title)
+            pub  = _parse_date(entry)
+            if not _is_recent(pub):
+                continue
 
+            lang = _detect_language(title)
+
+            # Local keyword filter
+            if not _keyword_matches(title, lang):
+                continue
+
+            seen_links.add(link)
             articles.append({
                 "title":     title,
                 "link":      link,
-                "published": pub_date,
+                "published": pub,
                 "source":    site,
-                "language":  language,
-                "image_url": image_url,
+                "language":  lang,
+                "image_url": _extract_image(entry),
             })
 
         time.sleep(DELAY_SECS)
@@ -239,28 +340,22 @@ def scrape_site(site: str, keywords: list, days_back: int = DAYS_BACK) -> list:
 
 def scrape_all(
     sites: list = None,
-    ar_keywords: list = None,
-    en_keywords: list = None,
     days_back: int = DAYS_BACK,
 ) -> list:
     """
-    Scrape all sites with both Arabic and English keywords.
-
-    Returns a flat list of raw article dicts across all sites.
+    Scrape all sites. Returns flat deduplicated list of raw article dicts.
     """
-    sites       = sites       or SITES
-    ar_keywords = ar_keywords or ARABIC_KEYWORDS
-    en_keywords = en_keywords or ENGLISH_KEYWORDS
+    global DAYS_BACK
+    DAYS_BACK = days_back
 
+    sites        = sites or SITES
     all_articles: list = []
     seen_links:   set  = set()
 
+    print(f"[scraper] Scraping {len(sites)} sites ({days_back} day window)...")
     for site in sites:
-        print(f"  [scraper] {site} ...", end=" ", flush=True)
-        site_articles = (
-            scrape_site(site, ar_keywords, days_back) +
-            scrape_site(site, en_keywords, days_back)
-        )
+        print(f"  {site} ...", end=" ", flush=True)
+        site_articles = scrape_site(site)
 
         unique = []
         for art in site_articles:
@@ -269,18 +364,22 @@ def scrape_all(
                 seen_links.add(key)
                 unique.append(art)
 
-        print(f"{len(unique)} articles")
+        ar = len([a for a in unique if a["language"] == "ar"])
+        en = len([a for a in unique if a["language"] == "en"])
+        print(f"{len(unique)} articles (AR:{ar} EN:{en})")
         all_articles.extend(unique)
 
-    print(f"  [scraper] Total: {len(all_articles)} articles across {len(sites)} sites")
+    ar_total = len([a for a in all_articles if a["language"] == "ar"])
+    en_total = len([a for a in all_articles if a["language"] == "en"])
+    print(f"\n[scraper] Total: {len(all_articles)} articles "
+          f"(AR:{ar_total} EN:{en_total}) across {len(sites)} sites")
     return all_articles
 
 
 # ── Standalone run ────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     results = scrape_all()
-    print(f"\nSample (first 3):")
-    for art in results[:3]:
-        print(f"  [{art['language']}] {art['title'][:80]}")
-        print(f"         {art['link'][:80]}")
-        print(f"         {art['published']}")
+    print(f"\nSample (first 5):")
+    for art in results[:5]:
+        print(f"  [{art['language']}] {art['title'][:75]}")
+        print(f"         {art['link'][:75]}")

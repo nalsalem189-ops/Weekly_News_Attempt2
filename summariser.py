@@ -1,16 +1,16 @@
 """
 summariser.py
-Fetches the full article content from the article URL, then generates
-a short news summary using a local Ollama model.
+Fetches full article content then generates summaries via local Ollama.
 
-Input  : scored dict from scorer.score_and_rank() — {"ar": [...], "en": [...]}
-Output : same structure with "summary" field added to each article
+Google News RSS gives us CBMi... redirect URLs. This module resolves them
+to real article URLs, fetches the page content, then summarises via Ollama.
 
-Articles where content cannot be fetched are dropped entirely.
-No title-only summaries are ever generated.
+No title-only summaries are ever generated. Articles that can't be
+resolved or fetched are dropped entirely.
 """
 
 import re
+import time
 import requests
 from bs4 import BeautifulSoup
 
@@ -19,7 +19,7 @@ OLLAMA_URL      = "http://localhost:11434/api/generate"
 MODEL           = "qwen2.5:14b"
 TIMEOUT_OLLAMA  = 120
 TIMEOUT_FETCH   = 15
-MIN_CONTENT_LEN = 150   # minimum chars to consider content usable
+MIN_CONTENT_LEN = 150
 
 HEADERS = {
     "User-Agent": (
@@ -42,7 +42,7 @@ PROMPT_AR = """أنت محرر أخبار محترف. بناءً على محتو
 الملخص:"""
 
 PROMPT_EN = """You are a professional news editor. Based on the following article content, write a concise news summary of 2 to 3 sentences in English.
-The tone should be neutral and professional, suitable for publication in a company's internal weekly newsletter.
+The tone should be neutral and professional, suitable for a company's internal weekly newsletter.
 Do not start with "Summary:" or any introduction — write the text directly.
 
 Article content:
@@ -51,38 +51,94 @@ Article content:
 Summary:"""
 
 
-# ── Content fetcher ───────────────────────────────────────────────────────────
+# ── URL resolver ──────────────────────────────────────────────────────────────
+
+def _is_valid_article_url(url: str) -> bool:
+    bad = ("google.com", "googleusercontent.com", "gstatic.com", "googleapis.com", "ggpht.com")
+    return bool(url) and url.startswith("http") and not any(b in url for b in bad)
+
+
+def resolve_google_url(url: str) -> str | None:
+    """Resolve a Google News CBMi... URL to the real publisher article URL."""
+    if not url:
+        return None
+    if "news.google.com" not in url:
+        return url if _is_valid_article_url(url) else None
+
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT_FETCH, allow_redirects=True)
+
+        # Best case: HTTP redirect landed on a non-Google page
+        if _is_valid_article_url(resp.url):
+            return resp.url
+
+        html = resp.text
+
+        # 1. JS window.location redirect
+        m = re.search(r'window\.location(?:\.href)?\s*=\s*["\x27](https?://[^"\x27 ]{20,})["\x27]', html)
+        if m and _is_valid_article_url(m.group(1)):
+            return m.group(1)
+
+        # 2. <link rel="canonical">
+        m = re.search(r'<link[^>]+rel=["\x27]canonical["\x27][^>]+href=["\x27]([^"\x27<>]{20,})["\x27]', html, re.IGNORECASE)
+        if m and _is_valid_article_url(m.group(1)):
+            return m.group(1)
+
+        # 3. og:url meta tag
+        m = re.search(r'<meta[^>]+property=["\x27]og:url["\x27][^>]+content=["\x27]([^"\x27<>]{20,})["\x27]', html, re.IGNORECASE)
+        if m and _is_valid_article_url(m.group(1)):
+            return m.group(1)
+
+        # 4. Any href pointing to a real article URL
+        matches = re.findall(r'href=["\x27](https?://[^"\x27<> ]{30,})["\x27]', html)
+        for href in matches:
+            if _is_valid_article_url(href):
+                return href
+
+    except Exception as exc:
+        print(f"    [resolve] Error: {exc}")
+
+    return None
 
 def fetch_article_content(url: str) -> str | None:
     """
-    Fetch and extract the main body text from an article URL.
-    Returns cleaned text, or None if content is unavailable or too short.
+    Resolve the URL if needed, then fetch and extract article body text.
+    Returns cleaned text or None if content is unavailable/too short.
     """
+    # Step 1: Resolve Google redirect if needed
+    resolved_url = url
+    if "news.google.com" in (url or ""):
+        print(f"    [resolve] {url[:70]}...")
+        resolved = resolve_google_url(url)
+        if not resolved:
+            print(f"    [resolve] ✗ Could not resolve URL")
+            return None, None
+        print(f"    [resolve] ✓ {resolved[:70]}")
+        url = resolved
+        resolved_url = resolved
+
     if not url or url == "#":
         return None
 
+    # Step 2: Fetch article page
     try:
-        resp = requests.get(
-            url, headers=HEADERS,
-            timeout=TIMEOUT_FETCH,
-            allow_redirects=True
-        )
+        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT_FETCH,
+                            allow_redirects=True)
         resp.raise_for_status()
         resp.encoding = resp.apparent_encoding or "utf-8"
     except Exception as exc:
-        print(f"    [fetch] Failed to retrieve: {exc}")
-        return None
+        print(f"    [fetch] Failed: {exc}")
+        return None, None
 
+    # Step 3: Extract body text
     try:
         soup = BeautifulSoup(resp.text, "lxml")
 
-        # Remove clutter
         for tag in soup(["script", "style", "nav", "header", "footer",
                          "aside", "figure", "figcaption", "form", "button",
                          "noscript", "iframe"]):
             tag.decompose()
 
-        # Try common article body selectors
         content = ""
         for selector in [
             "article",
@@ -101,7 +157,6 @@ def fetch_article_content(url: str) -> str | None:
                 if len(content) >= MIN_CONTENT_LEN:
                     break
 
-        # Fallback: all paragraphs
         if len(content) < MIN_CONTENT_LEN:
             paragraphs = soup.find_all("p")
             content = " ".join(p.get_text(strip=True) for p in paragraphs)
@@ -109,51 +164,34 @@ def fetch_article_content(url: str) -> str | None:
         content = re.sub(r"\s+", " ", content).strip()
 
         if len(content) < MIN_CONTENT_LEN:
-            print(f"    [fetch] Content too short ({len(content)} chars) — skipping")
+            print(f"    [fetch] Content too short ({len(content)} chars)")
             return None
 
-        # Trim to keep prompt manageable
-        return content[:3000]
+        return content[:3000], resolved_url
 
     except Exception as exc:
         print(f"    [fetch] Parse error: {exc}")
-        return None
+        return None, None
 
 
 # ── Ollama summariser ─────────────────────────────────────────────────────────
 
 def summarise_content(content: str, lang: str) -> str | None:
-    """
-    Send article content to Ollama and return the generated summary.
-    Returns None on any failure.
-    """
-    prompt = (PROMPT_AR if lang == "ar" else PROMPT_EN).format(content=content)
-
+    prompt  = (PROMPT_AR if lang == "ar" else PROMPT_EN).format(content=content)
     payload = {
         "model":  MODEL,
         "prompt": prompt,
         "stream": False,
-        "options": {
-            "temperature": 0.4,
-            "num_predict": 250,
-        },
+        "options": {"temperature": 0.4, "num_predict": 250},
     }
-
     try:
         resp = requests.post(OLLAMA_URL, json=payload, timeout=TIMEOUT_OLLAMA)
         resp.raise_for_status()
         summary = resp.json().get("response", "").strip()
         return summary if summary else None
-
     except requests.exceptions.ConnectionError:
-        print(f"\n  [summariser] Cannot connect to Ollama at {OLLAMA_URL}")
-        print(f"  [summariser] Run: ollama serve")
+        print(f"\n  [summariser] Cannot connect to Ollama. Run: ollama serve")
         return None
-
-    except requests.exceptions.Timeout:
-        print(f"\n  [summariser] Ollama timed out")
-        return None
-
     except Exception as exc:
         print(f"\n  [summariser] Error: {exc}")
         return None
@@ -163,18 +201,8 @@ def summarise_content(content: str, lang: str) -> str | None:
 
 def summarise_all(ranked: dict) -> dict:
     """
-    Fetch article content and generate summaries for all scored articles.
-
-    Articles where content cannot be fetched are dropped entirely —
-    no title-only summaries are ever produced.
-
-    Parameters
-    ----------
-    ranked : output from scorer.score_and_rank() — {"ar": [...], "en": [...]}
-
-    Returns
-    -------
-    Same structure with "summary" added, articles with no usable content removed.
+    Resolve URLs, fetch content, generate summaries for all scored articles.
+    Articles that can't be resolved/fetched are dropped — no title-only summaries.
     """
     result = {"ar": [], "en": []}
 
@@ -187,27 +215,26 @@ def summarise_all(ranked: dict) -> dict:
             title = article.get("title", "")
             url   = article.get("link", "")
             print(f"\n  {i}/{len(articles)} {title[:65]}...")
-            print(f"    URL: {url[:70]}")
 
-            # Step 1 — fetch article content
-            content = fetch_article_content(url)
+            content, real_url = fetch_article_content(url)
             if content is None:
                 print(f"    ✗ Dropped — could not extract content")
                 dropped += 1
                 continue
 
-            print(f"    ✓ {len(content)} chars extracted")
-
-            # Step 2 — summarise from content
-            print(f"    Summarising...", end=" ", flush=True)
+            print(f"    ✓ {len(content)} chars | Summarising...", end=" ", flush=True)
             summary = summarise_content(content, lang)
             if summary is None:
-                print("✗ Failed — dropping article")
+                print("✗ Failed")
                 dropped += 1
                 continue
 
             print("✓")
-            result[lang].append({**article, "summary": summary})
+            # Store the resolved real URL so newsletter links work
+            updated = {**article, "summary": summary}
+            if real_url and real_url != url:
+                updated["link"] = real_url
+            result[lang].append(updated)
             kept += 1
 
         print(f"\n  [{lang.upper()}] {kept} summarised, {dropped} dropped")
@@ -224,15 +251,13 @@ if __name__ == "__main__":
 
     print("[summariser] Scraping...")
     raw = scrape_all()
-
     print("[summariser] Scoring...")
     ranked = score_and_rank(raw)
-
-    print("[summariser] Fetching content and summarising...")
+    print("[summariser] Summarising...")
     result = summarise_all(ranked)
 
     for lang, label in [("ar", "Arabic"), ("en", "English")]:
-        print(f"\n── {label} Summaries ──────────────────────────────────")
+        print(f"\n── {label} ──")
         for i, art in enumerate(result[lang], 1):
-            print(f"\n  {i}. [{art['final_score']}pts] {art['title'][:70]}")
-            print(f"     {art.get('summary', '')[:200]}")
+            print(f"  {i}. [{art['final_score']}pts] {art['title'][:70]}")
+            print(f"     {art.get('summary','')[:200]}")
