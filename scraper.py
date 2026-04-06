@@ -309,8 +309,18 @@ def scrape_site(site: str) -> list:
             if not title:
                 continue
 
-            link = _extract_real_url(entry)
-            if link in seen_links:
+            # Always keep the raw Google article link — it opens the correct
+            # Google News page with a "Visit site" button even if not resolved.
+            raw_link = entry.get("link", "")
+
+            # Also try to extract the real publisher URL from the RSS entry
+            real_link = _extract_real_url(entry)
+
+            # Use real link if it's genuinely a publisher URL, else fall back to raw
+            bad = ("news.google.com", "google.com", "googleusercontent.com")
+            link = real_link if real_link and not any(b in real_link for b in bad) else raw_link
+
+            if not link or link in seen_links:
                 continue
 
             pub  = _parse_date(entry)
@@ -327,6 +337,7 @@ def scrape_site(site: str) -> list:
             articles.append({
                 "title":     title,
                 "link":      link,
+                "raw_link":  raw_link,   # always the Google article page
                 "published": pub,
                 "source":    site,
                 "language":  lang,

@@ -142,6 +142,20 @@ ECONOMY_EN = [
 
 # ── Scoring ───────────────────────────────────────────────────────────────────
 
+def _kw_match(title: str, keyword: str) -> bool:
+    """
+    Check if keyword appears in title.
+    For short keywords (<=4 chars) use word-boundary matching to avoid
+    false positives where the keyword is a substring of another word.
+    e.g. "سمة" should NOT match "حاسمة"
+    """
+    if len(keyword) <= 4:
+        # Word boundary: keyword must be surrounded by spaces or start/end of string
+        pattern = r'(?:^|\s)' + re.escape(keyword) + r'(?:\s|$)'
+        return bool(re.search(pattern, title))
+    return keyword in title
+
+
 def score_article(article: dict) -> tuple[int, list[str]]:
     """
     Score a single article title against all keyword categories.
@@ -152,32 +166,32 @@ def score_article(article: dict) -> tuple[int, list[str]]:
     lang  = article.get("language", "ar")
 
     if lang == "en":
-        simah_kw    = SIMAH_EN
-        sama_kw     = SAMA_EN
+        simah_kw     = SIMAH_EN
+        sama_kw      = SAMA_EN
         financial_kw = FINANCIAL_EN
-        economy_kw  = ECONOMY_EN
+        economy_kw   = ECONOMY_EN
     else:
-        simah_kw    = SIMAH_AR
-        sama_kw     = SAMA_AR
+        simah_kw     = SIMAH_AR
+        sama_kw      = SAMA_AR
         financial_kw = FINANCIAL_AR
-        economy_kw  = ECONOMY_AR
+        economy_kw   = ECONOMY_AR
 
     total = 0
     cats  = []
 
-    if any(kw in title for kw in simah_kw):
+    if any(_kw_match(title, kw) for kw in simah_kw):
         total += SCORE_SIMAH
         cats.append("SIMAH")
 
-    if any(kw in title for kw in sama_kw):
+    if any(_kw_match(title, kw) for kw in sama_kw):
         total += SCORE_SAMA
         cats.append("SAMA")
 
-    if any(kw in title for kw in financial_kw):
+    if any(_kw_match(title, kw) for kw in financial_kw):
         total += SCORE_FINANCIAL
         cats.append("Financial")
 
-    if any(kw in title for kw in economy_kw):
+    if any(_kw_match(title, kw) for kw in economy_kw):
         total += SCORE_ECONOMY
         cats.append("Economy")
 

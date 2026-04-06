@@ -29,6 +29,7 @@ from pathlib import Path
 # ── File paths ────────────────────────────────────────────────────────────────
 REVIEW_DATA_FILE = "review_data.json"
 APPROVED_FILE    = "approved_articles.json"
+STATUS_FILE      = "pipeline_status.json"
 OUTPUT_HTML      = "weekly_news.html"
 
 BANNER = """
@@ -95,38 +96,18 @@ def save_review_data(with_images: dict) -> None:
     print(f"  Saved {ar} AR + {en} EN candidates → {REVIEW_DATA_FILE}")
 
 
-def run_review() -> None:
-    """Launch Streamlit review app and block until approved_articles.json appears."""
-    # Clean any leftover approval file from previous runs
-    if os.path.exists(APPROVED_FILE):
-        os.remove(APPROVED_FILE)
-
-    print("  Launching review dashboard...")
-    print("  → Open http://localhost:8501 in your browser if it doesn't open automatically\n")
-
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "streamlit", "run", "review_app.py",
-         "--server.headless", "false",
-         "--browser.gatherUsageStats", "false"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-    # Give Streamlit a moment to start, then open browser
-    time.sleep(3)
-    webbrowser.open("http://localhost:8501")
-
+def run_review(streamlit_proc) -> None:
+    """Wait for human to approve articles via the already-running Streamlit app."""
     print("  Waiting for reviewer approval", end="", flush=True)
     try:
         while not os.path.exists(APPROVED_FILE):
             time.sleep(2)
             print(".", end="", flush=True)
     except KeyboardInterrupt:
-        proc.terminate()
+        streamlit_proc.terminate()
         abort("Pipeline cancelled by user.")
-
     print(" ✓")
-    proc.terminate()
+    streamlit_proc.terminate()
 
 
 def load_approved() -> list:
@@ -177,9 +158,15 @@ def run_generate(articles: list, issue_num: str) -> str:
     return path
 
 
+def write_status(step: str) -> None:
+    """Write current pipeline step so the review dashboard loading screen can show it."""
+    with open(STATUS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"step": step}, f)
+
+
 def cleanup() -> None:
     """Remove intermediate files after successful run."""
-    for f in [REVIEW_DATA_FILE, APPROVED_FILE]:
+    for f in [REVIEW_DATA_FILE, APPROVED_FILE, STATUS_FILE]:
         if os.path.exists(f):
             os.remove(f)
 
@@ -197,29 +184,49 @@ def main() -> None:
     print(BANNER)
     print(f"  Issue #{issue_num}  |  {datetime.now().strftime('%A, %B %d %Y')}")
 
+    # Clean leftover files from previous runs
+    for f in [REVIEW_DATA_FILE, APPROVED_FILE, STATUS_FILE]:
+        if os.path.exists(f): os.remove(f)
+
+    # Launch Streamlit early so the loading screen shows during pipeline
+    print("  Launching review dashboard (loading screen)...")
+    streamlit_proc = subprocess.Popen(
+        [sys.executable, "-m", "streamlit", "run", "review_app.py",
+         "--server.headless", "false",
+         "--browser.gatherUsageStats", "false"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    time.sleep(3)
+    webbrowser.open("http://localhost:8501")
+
     TOTAL = 7
 
     # ── Step 1: Scrape ────────────────────────────────────────────────────────
     step(1, TOTAL, "Scraping news sites via Google News RSS")
+    write_status("Scraping news sites...")
     raw_articles = run_scrape()
     print(f"  ✓ {len(raw_articles)} raw articles collected")
 
     # ── Step 2: Score ─────────────────────────────────────────────────────────
     step(2, TOTAL, "Scoring and ranking articles")
+    write_status("Scoring and ranking articles...")
     ranked = run_score(raw_articles)
 
     # ── Step 3: Summarise ─────────────────────────────────────────────────────
     step(3, TOTAL, "Fetching article content and generating summaries")
+    write_status("Fetching content and generating summaries...")
     summarised = run_summarise(ranked)
 
     # ── Step 4: Images ───────────────────────────────────────────────────────
     step(4, TOTAL, "Resolving images for candidate articles")
+    write_status("Resolving images...")
     with_images = run_images(summarised)
 
     # ── Step 5: Review ────────────────────────────────────────────────────────
     step(5, TOTAL, "Human review — select 2 Arabic + 2 English articles")
+    write_status("ready")
     save_review_data(with_images)
-    run_review()
+    run_review(streamlit_proc)
 
     # ── Step 6: Load approved + arrange ──────────────────────────────────────
     step(6, TOTAL, "Loading approved articles")

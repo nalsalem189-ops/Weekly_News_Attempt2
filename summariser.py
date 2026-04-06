@@ -10,9 +10,9 @@ resolved or fetched are dropped entirely.
 """
 
 import re
-import time
 import requests
-from bs4 import BeautifulSoup
+import trafilatura
+from playwright.sync_api import sync_playwright
 
 # ── Config ────────────────────────────────────────────────────────────────────
 OLLAMA_URL      = "http://localhost:11434/api/generate"
@@ -54,56 +54,95 @@ Summary:"""
 # ── URL resolver ──────────────────────────────────────────────────────────────
 
 def _is_valid_article_url(url: str) -> bool:
+    """Return True if URL looks like a real article, not Google infrastructure."""
     bad = ("google.com", "googleusercontent.com", "gstatic.com", "googleapis.com", "ggpht.com")
     return bool(url) and url.startswith("http") and not any(b in url for b in bad)
 
 
+# Shared Playwright browser instance — created once, reused across all articles
+_playwright_instance = None
+_browser_instance = None
+
+
+def _get_browser():
+    """Get or create a shared Playwright browser instance."""
+    global _playwright_instance, _browser_instance
+    if _browser_instance is None:
+        _playwright_instance = sync_playwright().start()
+        _browser_instance = _playwright_instance.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+            ],
+        )
+    return _browser_instance
+
+
+def close_browser():
+    """Call this after all articles are processed."""
+    global _playwright_instance, _browser_instance
+    if _browser_instance:
+        try:
+            _browser_instance.close()
+        except Exception:
+            pass
+        _browser_instance = None
+    if _playwright_instance:
+        try:
+            _playwright_instance.stop()
+        except Exception:
+            pass
+        _playwright_instance = None
+
+
 def resolve_google_url(url: str) -> str | None:
-    """Resolve a Google News CBMi... URL to the real publisher article URL."""
+    """
+    Resolve a Google News CBMi... URL using Playwright.
+    Navigates in a real browser so JS redirects work.
+    Returns the real publisher URL, or None on failure.
+    """
     if not url:
         return None
     if "news.google.com" not in url:
         return url if _is_valid_article_url(url) else None
 
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT_FETCH, allow_redirects=True)
-
-        # Best case: HTTP redirect landed on a non-Google page
-        if _is_valid_article_url(resp.url):
-            return resp.url
-
-        html = resp.text
-
-        # 1. JS window.location redirect
-        m = re.search(r'window\.location(?:\.href)?\s*=\s*["\x27](https?://[^"\x27 ]{20,})["\x27]', html)
-        if m and _is_valid_article_url(m.group(1)):
-            return m.group(1)
-
-        # 2. <link rel="canonical">
-        m = re.search(r'<link[^>]+rel=["\x27]canonical["\x27][^>]+href=["\x27]([^"\x27<>]{20,})["\x27]', html, re.IGNORECASE)
-        if m and _is_valid_article_url(m.group(1)):
-            return m.group(1)
-
-        # 3. og:url meta tag
-        m = re.search(r'<meta[^>]+property=["\x27]og:url["\x27][^>]+content=["\x27]([^"\x27<>]{20,})["\x27]', html, re.IGNORECASE)
-        if m and _is_valid_article_url(m.group(1)):
-            return m.group(1)
-
-        # 4. Any href pointing to a real article URL
-        matches = re.findall(r'href=["\x27](https?://[^"\x27<> ]{30,})["\x27]', html)
-        for href in matches:
-            if _is_valid_article_url(href):
-                return href
-
+        browser = _get_browser()
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            )
+        )
+        page = context.new_page()
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            # Wait up to 8s for URL to leave news.google.com
+            for _ in range(16):
+                current = page.url
+                if _is_valid_article_url(current):
+                    return current
+                page.wait_for_timeout(500)
+            # Last check
+            current = page.url
+            return current if _is_valid_article_url(current) else None
+        finally:
+            page.close()
+            context.close()
     except Exception as exc:
-        print(f"    [resolve] Error: {exc}")
+        print(f"    [resolve] Playwright error: {exc}")
+        return None
 
-    return None
 
-def fetch_article_content(url: str) -> str | None:
+def fetch_article_content(url: str) -> tuple[str | None, str | None]:
     """
-    Resolve the URL if needed, then fetch and extract article body text.
-    Returns cleaned text or None if content is unavailable/too short.
+    Resolve the URL if needed, then fetch and extract article body text
+    using trafilatura (much better than BeautifulSoup for news articles).
+
+    Returns (content, resolved_url) or (None, None) on failure.
     """
     # Step 1: Resolve Google redirect if needed
     resolved_url = url
@@ -111,70 +150,46 @@ def fetch_article_content(url: str) -> str | None:
         print(f"    [resolve] {url[:70]}...")
         resolved = resolve_google_url(url)
         if not resolved:
-            print(f"    [resolve] ✗ Could not resolve URL")
+            print(f"    [resolve] Could not resolve URL")
             return None, None
-        print(f"    [resolve] ✓ {resolved[:70]}")
-        url = resolved
+        print(f"    [resolve] {resolved[:70]}")
         resolved_url = resolved
 
-    if not url or url == "#":
-        return None
+    if not resolved_url or resolved_url == "#":
+        return None, None
 
-    # Step 2: Fetch article page
+    # Step 2: Fetch and extract with trafilatura
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT_FETCH,
-                            allow_redirects=True)
+        downloaded = trafilatura.fetch_url(resolved_url)
+        if downloaded:
+            content = trafilatura.extract(
+                downloaded,
+                include_comments=False,
+                include_tables=False,
+                no_fallback=False,
+            )
+            if content and len(content) >= 150:
+                print(f"    [fetch] {len(content)} chars via trafilatura")
+                return content[:3000], resolved_url
+
+        # Fallback: plain requests if trafilatura fails
+        resp = requests.get(
+            resolved_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            timeout=15, allow_redirects=True,
+        )
         resp.raise_for_status()
-        resp.encoding = resp.apparent_encoding or "utf-8"
-    except Exception as exc:
-        print(f"    [fetch] Failed: {exc}")
+        content = trafilatura.extract(resp.text, include_comments=False, include_tables=False)
+        if content and len(content) >= 150:
+            print(f"    [fetch] {len(content)} chars via requests+trafilatura")
+            return content[:3000], resolved_url
+
+        print(f"    [fetch] Content too short or empty")
         return None, None
 
-    # Step 3: Extract body text
-    try:
-        soup = BeautifulSoup(resp.text, "lxml")
-
-        for tag in soup(["script", "style", "nav", "header", "footer",
-                         "aside", "figure", "figcaption", "form", "button",
-                         "noscript", "iframe"]):
-            tag.decompose()
-
-        content = ""
-        for selector in [
-            "article",
-            '[class*="article-body"]',
-            '[class*="article-content"]',
-            '[class*="post-content"]',
-            '[class*="story-body"]',
-            '[class*="news-body"]',
-            '[class*="entry-content"]',
-            '[class*="content-body"]',
-            "main",
-        ]:
-            el = soup.select_one(selector)
-            if el:
-                content = el.get_text(separator=" ", strip=True)
-                if len(content) >= MIN_CONTENT_LEN:
-                    break
-
-        if len(content) < MIN_CONTENT_LEN:
-            paragraphs = soup.find_all("p")
-            content = " ".join(p.get_text(strip=True) for p in paragraphs)
-
-        content = re.sub(r"\s+", " ", content).strip()
-
-        if len(content) < MIN_CONTENT_LEN:
-            print(f"    [fetch] Content too short ({len(content)} chars)")
-            return None
-
-        return content[:3000], resolved_url
-
     except Exception as exc:
-        print(f"    [fetch] Parse error: {exc}")
+        print(f"    [fetch] Error: {exc}")
         return None, None
-
-
-# ── Ollama summariser ─────────────────────────────────────────────────────────
 
 def summarise_content(content: str, lang: str) -> str | None:
     prompt  = (PROMPT_AR if lang == "ar" else PROMPT_EN).format(content=content)
@@ -232,8 +247,13 @@ def summarise_all(ranked: dict) -> dict:
             print("✓")
             # Store the resolved real URL so newsletter links work
             updated = {**article, "summary": summary}
+            # Always preserve raw_link as fallback
+            if not updated.get("raw_link"):
+                updated["raw_link"] = article.get("link", "")
             if real_url and real_url != url:
-                updated["link"] = real_url
+                bad = ("googleusercontent.com", "analytics", "google-analytics")
+                if not any(b in real_url for b in bad):
+                    updated["link"] = real_url
             result[lang].append(updated)
             kept += 1
 
@@ -241,6 +261,7 @@ def summarise_all(ranked: dict) -> dict:
 
     total = len(result["ar"]) + len(result["en"])
     print(f"\n[summariser] Complete — {total} articles with summaries")
+    close_browser()
     return result
 
 

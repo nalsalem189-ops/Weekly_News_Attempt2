@@ -52,6 +52,15 @@ def _e(text: str) -> str:
     return html_lib.escape(str(text or ""))
 
 
+def _link(article: dict) -> str:
+    """Return the best available link, HTML-escaped."""
+    link     = article.get("link", "")
+    raw_link = article.get("raw_link", "")
+    bad      = ("googleusercontent.com", "analytics.js", "google-analytics.com")
+    use = link if (link and not any(b in link for b in bad)) else raw_link
+    return html_lib.escape(use or "#")
+
+
 def _hijri_date(now: datetime) -> str:
     if HAS_HIJRI:
         try:
@@ -124,9 +133,9 @@ CSS = """
   /* ── Card base ── */
   .card { background: var(--navy-card); border-radius: 10px; overflow: hidden; }
 
-  /* ── Top Arabic: image LEFT, text RIGHT (RTL) ── */
+  /* ── Top Arabic: text LEFT, image RIGHT (RTL) ── */
   .card-top {
-    display: grid; grid-template-columns: 200px 1fr; min-height: 210px;
+    display: grid; grid-template-columns: 1fr 200px; min-height: 210px;
   }
   .card-top .card-image { overflow: hidden; }
   .card-top .card-text {
@@ -220,14 +229,14 @@ FOOTER_ICONS = """
 def _card_top_arabic(article: dict) -> str:
     return f"""
     <div class="card card-top">
-      <div class="card-image">{_img_tag(article)}</div>
       <div class="card-text">
         <div>
           <div class="card-title-ar">{_e(article.get("title",""))}</div>
           <div class="card-body-ar">{_e(article.get("summary",""))}</div>
         </div>
-        <a class="read-more read-more-ar" href="{_e(article.get("link","#"))}">للمزيد</a>
+        <a class="read-more read-more-ar" href="{_link(article)}">للمزيد</a>
       </div>
+      <div class="card-image">{_img_tag(article)}</div>
     </div>"""
 
 
@@ -238,7 +247,7 @@ def _card_mid_arabic(article: dict) -> str:
         <div class="card-title-ar">{_e(article.get("title",""))}</div>
         <div class="card-body-ar">{_e(article.get("summary",""))}</div>
       </div>
-      <a class="read-more read-more-ar" href="{_e(article.get("link","#"))}">للمزيد</a>
+      <a class="read-more read-more-ar" href="{_link(article)}">للمزيد</a>
     </div>"""
 
 
@@ -249,7 +258,7 @@ def _card_mid_english(article: dict) -> str:
         <div class="card-title-en">{_e(article.get("title",""))}</div>
         <div class="card-body-en">{_e(article.get("summary",""))}</div>
       </div>
-      <a class="read-more read-more-en" href="{_e(article.get("link","#"))}">Read More...</a>
+      <a class="read-more read-more-en" href="{_link(article)}">Read More...</a>
     </div>"""
 
 
@@ -262,7 +271,7 @@ def _card_bottom_english(article: dict) -> str:
           <div class="card-title-en">{_e(article.get("title",""))}</div>
           <div class="card-body-en">{_e(article.get("summary",""))}</div>
         </div>
-        <a class="read-more read-more-en" href="{_e(article.get("link","#"))}">Read More...</a>
+        <a class="read-more read-more-en" href="{_link(article)}">Read More...</a>
       </div>
     </div>"""
 
@@ -323,8 +332,8 @@ def generate_report(
   <div class="content">
     {_card_top_arabic(articles[0])}
     <div class="card-row">
-      {_card_mid_arabic(articles[1])}
       {_card_mid_english(articles[2])}
+      {_card_mid_arabic(articles[1])}
     </div>
     {_card_bottom_english(articles[3])}
   </div>
